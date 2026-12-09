@@ -17,6 +17,7 @@ from biotite.sequence.align import align_optimal, SubstitutionMatrix
 from protein_chain import WrappedProteinChain
 from tokenizer import *
 import util
+from dataset.splitting import drop_straddling, holdout_groups, holdout_proteins, protein_groups, protein_keys
 
 def convert_chain_id(pdb_path, chain_id):
 
@@ -607,13 +608,22 @@ class BaseDataset(Dataset):
     ):
         """
         Perform splitting:
-        - step 1: for each fold, split superfamilies into two groups (60%, 40%) 
-            for training and test, resulting in the fold-level datasets
-        - step 2: among the fold-level training data, for each superfamily, 
-            split the family into two groups (60%, 40%) for training and test, 
+        - step 1: for each fold, hold out `fold_split_ratio` of its superfamilies
+            for test, resulting in the fold-level datasets
+        - step 2: among the fold-level training data, for each superfamily,
+            hold out `superfamily_split_ratio` of its proteins for test,
             resulting in the superfamily-level datasets
-        - Step 3: from the test data above, randomly take out 20% proteins 
+        - Step 3: from each test set above, randomly take out
+            `fold_valid_ratio` / `superfamily_valid_ratio` of the proteins
             to create a validation set
+
+        A protein is a group of rows that share a UniProt accession or a
+        sequence (dataset/splitting.py): a chain can have several rows (one
+        per region or site), and a protein several chains. Steps 2 and 3 move
+        whole proteins. A protein that step 1 puts on both sides (a multi-domain
+        protein whose entries match domains of different superfamilies) keeps
+        the side with more of its rows, and its other rows are dropped. So no
+        protein is in two of the four splits.
         """
 
         # for each fold, split superfamilies
@@ -622,6 +632,7 @@ class BaseDataset(Dataset):
             fold_list.append(self.data[i]["fold_label"])
             superfamily_list.append(self.data[i]["superfamily_label"])
         fold_list, superfamily_list = np.array(fold_list), np.array(superfamily_list)
+        proteins = protein_groups([protein_keys(row) for row in self.data])
 
         fold_train_indices, fold_test_indices = [], []
         for fold_idx in set(fold_list):
@@ -637,24 +648,27 @@ class BaseDataset(Dataset):
             else:
                 fold_train_indices += indices.tolist()
 
-        fold_test_indices, fold_valid_indices = train_test_split(fold_test_indices, 
-                                    test_size=fold_valid_ratio, random_state=seed)
+        # a protein on both sides of the fold-level split keeps one side
+        fold_train_indices, fold_test_indices, dropped_indices = drop_straddling(
+            fold_train_indices, fold_test_indices, proteins)
 
-        # among the fold-level training data, for each superfamily, random split 
-        fold_train_indices = np.array(fold_train_indices)
-        sf_train_indices, sf_test_indices = [], []
-        for sf_idx in set(superfamily_list[fold_train_indices].tolist()):
-            indices = (superfamily_list[fold_train_indices] == sf_idx).nonzero()[0]
-            if int(len(indices) * superfamily_split_ratio) > 0:
-                train_indices, test_indices = train_test_split(indices, 
-                                        test_size=superfamily_split_ratio, random_state=seed)
-                sf_train_indices += fold_train_indices[train_indices].tolist()
-                sf_test_indices += fold_train_indices[test_indices].tolist()
-            else:
-                sf_train_indices += fold_train_indices[indices].tolist()
+        # validation: whole proteins from the fold-level test data
+        fold_test_indices = np.array(fold_test_indices, dtype=int)
+        keep_pos, valid_pos = holdout_groups(proteins[fold_test_indices], fold_valid_ratio, seed)
+        fold_test_indices, fold_valid_indices = fold_test_indices[keep_pos].tolist(), fold_test_indices[valid_pos].tolist()
 
-        sf_test_indices, sf_valid_indices = train_test_split(sf_test_indices, 
-                                    test_size=superfamily_valid_ratio, random_state=seed)
+        # among the fold-level training data, for each superfamily, hold out
+        # whole proteins: a random split of the rows would put other rows of
+        # the same chain, and identical chains of other entries, on both sides
+        fold_train_indices = np.array(fold_train_indices, dtype=int)
+        train_pos, test_pos = holdout_proteins(
+            superfamily_list[fold_train_indices], proteins[fold_train_indices], superfamily_split_ratio, seed)
+        sf_train_indices = fold_train_indices[train_pos].tolist()
+        sf_test_indices = np.array(fold_train_indices[test_pos], dtype=int)
+
+        # validation: whole proteins from the superfamily-level test data
+        keep_pos, valid_pos = holdout_groups(proteins[sf_test_indices], superfamily_valid_ratio, seed)
+        sf_test_indices, sf_valid_indices = sf_test_indices[keep_pos].tolist(), sf_test_indices[valid_pos].tolist()
         
         train_indices = sf_train_indices
         valid_indices = fold_valid_indices + sf_valid_indices
@@ -666,11 +680,14 @@ class BaseDataset(Dataset):
         assert len(fold_test_indices) == len(set(fold_test_indices))
         assert len(superfamily_test_indices) == len(set(superfamily_test_indices))
         assert len(self.data) == (len(set(train_indices)) + len(set(valid_indices))
-                            + len(set(fold_test_indices)) + len(set(superfamily_test_indices)))
+                            + len(set(fold_test_indices)) + len(set(superfamily_test_indices))
+                            + len(dropped_indices))
 
         self.py_logger.info(f"After splitting, result in {len(train_indices)} training data, "
                             f"{len(valid_indices)} validation data, {len(fold_test_indices)} fold-level test data, "
-                            f"{len(superfamily_test_indices)} superfamily-level test data")
+                            f"{len(superfamily_test_indices)} superfamily-level test data; "
+                            f"{len(dropped_indices)} rows dropped (their protein is on the other side "
+                            f"of the fold-level split)")
         
         train_data = [self.data[idx] for idx in train_indices]
         valid_data = [self.data[idx] for idx in valid_indices]
