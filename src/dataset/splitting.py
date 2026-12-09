@@ -62,19 +62,26 @@ def protein_groups(keys):
     return np.array([find(row_keys[0]) for row_keys in keys], dtype=object)
 
 
-def holdout_groups(groups, test_size, seed):
+def enough(n, test_size, min_groups):
+    """May a group of n members give some to test? The benchmark's rule (min_groups None):
+    only if int(n * test_size) > 0; otherwise: if n >= min_groups (then ceil(n * test_size)
+    members go to test, as sklearn's train_test_split rounds the test share up)."""
+    return int(n * test_size) > 0 if min_groups is None else n >= min_groups
+
+
+def holdout_groups(groups, test_size, seed, min_groups=None):
     """Split items into train and test by group, so that no group is on both sides.
 
     `groups` holds one label per item, e.g. the protein of each row.
     `test_size` is the fraction of the groups (not of the items) that goes to test.
-    Returns two arrays of positions into `groups`: (train, test). If `test_size`
-    of the groups rounds down to 0, every item goes to train. The groups are
+    Returns two arrays of positions into `groups`: (train, test). If there are too
+    few groups (`enough`), every item goes to train. The groups are
     sorted before splitting, so the result depends neither on the order of the
     items nor on Python's string hashing.
     """
     groups = np.asarray(groups, dtype=object)
     vocab = sorted(set(groups.tolist()))
-    if int(len(vocab) * test_size) == 0:
+    if not enough(len(vocab), test_size, min_groups):
         return np.arange(len(groups)), np.array([], dtype=int)
     _, test_vocab = train_test_split(vocab, test_size=test_size, random_state=seed)
     test_vocab = set(test_vocab)
@@ -82,14 +89,13 @@ def holdout_groups(groups, test_size, seed):
     return (~is_test).nonzero()[0], is_test.nonzero()[0]
 
 
-def holdout_proteins(superfamilies, proteins, test_size, seed):
+def holdout_proteins(superfamilies, proteins, test_size, seed, min_proteins=None):
     """The superfamily-level split: in each superfamily, `test_size` of its proteins go to test.
 
     `superfamilies` and `proteins` (`protein_groups`) hold one label per row. A
     protein whose rows fall in several superfamilies counts in the one holding
     most of its rows (ties: the smallest label), and all its rows go to the same
-    side. As in the fold-level split, a superfamily whose `test_size` of
-    proteins rounds down to 0 stays in train. Returns two arrays of positions:
+    side. A superfamily with too few proteins (`enough`) stays in train. Returns two arrays of positions:
     (train, test).
     """
     superfamilies = np.asarray(superfamilies).tolist()
@@ -104,7 +110,7 @@ def holdout_proteins(superfamilies, proteins, test_size, seed):
     test = set()
     for sf in sorted(members):
         candidates = sorted(members[sf])
-        if int(len(candidates) * test_size) > 0:
+        if enough(len(candidates), test_size, min_proteins):
             _, held_out = train_test_split(candidates, test_size=test_size, random_state=seed)
             test.update(held_out)
     is_test = np.array([p in test for p in proteins], dtype=bool)
@@ -130,3 +136,59 @@ def drop_straddling(train_indices, test_indices, proteins):
     keep_test = np.array([p not in drop_test for p in proteins[test_indices].tolist()], dtype=bool)
     dropped = np.concatenate([train_indices[~keep_train], test_indices[~keep_test]])
     return train_indices[keep_train], test_indices[keep_test], dropped
+
+
+def split_rows(folds, superfamilies, proteins, fold_split_ratio=0.4, fold_valid_ratio=0.2,
+               superfamily_split_ratio=0.2, superfamily_valid_ratio=0.2, seed=42, min_groups=2):
+    """The benchmark's split, on one fold, superfamily and protein label per row.
+
+    1. For each fold, hold out `fold_split_ratio` of its superfamilies: their rows
+       are the fold-level test data.
+    2. A protein on both sides of step 1 keeps the side with more of its rows
+       (ties: train); its other rows are dropped (`drop_straddling`).
+    3. Among the remaining rows, for each superfamily, hold out
+       `superfamily_split_ratio` of its proteins: the superfamily-level test data
+       (`holdout_proteins`).
+    4. Validation takes `fold_valid_ratio` of the fold-level test proteins and
+       `superfamily_valid_ratio` of the superfamily-level test proteins.
+
+    Folds and superfamilies should be full CATH codes ("1.10.8", "1.10.8.10"): the
+    per-level numbers of the CATH domain list are not unique. A fold, superfamily or
+    test set gives members to test if it has at least `min_groups` of them (then
+    ceil(ratio * n)). The original code required int(ratio * n) > 0 (3 superfamilies
+    per fold, 5 proteins per superfamily); with real topologies, many of which have one
+    or two superfamilies, that leaves some test sets nearly empty. `min_groups=None`
+    restores the original rule. Labels are visited in
+    sorted order, so the result does not depend on the order of the rows or on
+    Python's string hashing. Returns arrays of row positions:
+    (train, validation, fold_test, superfamily_test, dropped).
+    """
+    folds = np.asarray(folds, dtype=object)
+    superfamilies = np.asarray(superfamilies, dtype=object)
+    proteins = np.asarray(proteins, dtype=object)
+
+    fold_train, fold_test = [], []
+    for fold in sorted(set(folds.tolist())):
+        indices = (folds == fold).nonzero()[0]
+        vocab = sorted(set(superfamilies[indices].tolist()))
+        if enough(len(vocab), fold_split_ratio, min_groups):
+            _, held_out = train_test_split(vocab, test_size=fold_split_ratio, random_state=seed)
+            is_test = np.isin(superfamilies[indices], held_out)
+            fold_train += indices[~is_test].tolist()
+            fold_test += indices[is_test].tolist()
+        else:
+            fold_train += indices.tolist()
+
+    fold_train, fold_test, dropped = drop_straddling(fold_train, fold_test, proteins)
+
+    keep, valid = holdout_groups(proteins[fold_test], fold_valid_ratio, seed, min_groups)
+    fold_valid, fold_test = fold_test[valid], fold_test[keep]
+
+    train_pos, test_pos = holdout_proteins(superfamilies[fold_train], proteins[fold_train],
+                                           superfamily_split_ratio, seed, min_groups)
+    train, sf_test = fold_train[train_pos], fold_train[test_pos]
+    keep, valid = holdout_groups(proteins[sf_test], superfamily_valid_ratio, seed, min_groups)
+    sf_valid, sf_test = sf_test[valid], sf_test[keep]
+
+    return (np.sort(train), np.sort(np.concatenate([fold_valid, sf_valid])), np.sort(fold_test),
+            np.sort(sf_test), np.sort(dropped))

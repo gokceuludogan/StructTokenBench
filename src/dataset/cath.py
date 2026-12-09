@@ -69,6 +69,18 @@ class CATHLabelMappingDataset():
         # corresponding to different fold and superfamily labels
 
     @staticmethod
+    def code(entry, levels):
+        """Full CATH code of a domain down to `levels` levels, e.g. 4 -> "1.10.8.10"
+
+        CATH numbers each level within its parent: in the domain list, superfamily
+        1.10.8.10 is "1 10 8 10", and topology (fold) number 8 or superfamily
+        number 10 alone names many unrelated nodes. Only the full code is unique.
+        """
+        return ".".join(str(entry[x]) for x in [
+            "class_label", "architecture_label", "fold_label", "superfamily_label",
+            "S35_cluster_label"][:levels])
+
+    @staticmethod
     def family_code(entry):
         """Full CATH code of a domain's S35 sequence family, e.g. "1.10.8.10.2"
 
@@ -83,9 +95,10 @@ class CATHLabelMappingDataset():
         """Retrieve fold and superfamily labels for data splitting
         `chain_id` could be "None"
 
-        Returns (fold_label, superfamily_label, chain_id), or None if no CATH
-        domain matches. With `return_family`, also the full code of the matched
-        domain's S35 family (see family_code).
+        Returns (fold_label, superfamily_label, chain_id) of the matched domain,
+        as full CATH codes ("1.10.8" and "1.10.8.10"), or None if no CATH domain
+        matches. With `return_family`, also the full code of the matched domain's
+        S35 family (see family_code).
         """
 
         if chain_id == "None":
@@ -110,7 +123,7 @@ class CATHLabelMappingDataset():
                 if chain_id == "None":
                     chain_id = tmp["pdb_id_chain_id"][-1]
 
-                return (tmp["fold_label"], tmp["superfamily_label"], chain_id) + ((self.family_code(tmp),) if return_family else ())
+                return (self.code(tmp, 3), self.code(tmp, 4), chain_id) + ((self.family_code(tmp),) if return_family else ())
             else:
 
                 return None
@@ -136,6 +149,6 @@ class CATHLabelMappingDataset():
         if chain_id == "None":
             chain_id = tmp["pdb_id_chain_id"][-1]
 
-        return (tmp["fold_label"], tmp["superfamily_label"], chain_id) + ((self.family_code(tmp),) if return_family else ())
+        return (self.code(tmp, 3), self.code(tmp, 4), chain_id) + ((self.family_code(tmp),) if return_family else ())
     
         

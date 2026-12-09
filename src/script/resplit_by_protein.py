@@ -35,6 +35,11 @@ Usage, from src/ (for the InterPro tasks, after relabel_interpro_with_sifts.py):
 
     python script/resplit_by_protein.py --data_dir $DIR/struct_token_bench_release_data/data
 
+With `--full_cath_codes` the script redoes the whole split instead, fold level included
+(`splitting.split_rows`): each row's fold and superfamily become the full codes of its CATH
+domain ("1.10.8", "1.10.8.10") rather than the release's per-level numbers, which name many
+unrelated nodes (topology 8 is 1.10.8, 2.170.8 and 4.10.8). This changes fold_test too.
+
 `--dry_run` prints the effect without writing. Each original file is kept as
 `<file>.random_row_split`, and re-running the script starts again from that
 copy. Tokenized caches built from the old files (`<file>_<tokenizer>_tokenized*`)
@@ -57,7 +62,7 @@ sys.path.append(exc_dir)
 sys.path.append(os.path.join(exc_dir, "dataset"))
 
 from cath import CATHLabelMappingDataset  # noqa: E402
-from splitting import drop_straddling, holdout_groups, holdout_proteins, protein_groups, protein_keys  # noqa: E402
+from splitting import drop_straddling, holdout_groups, holdout_proteins, protein_groups, protein_keys, split_rows  # noqa: E402
 
 SPLITS = ["train", "validation", "fold_test", "superfamily_test"]
 BACKUP_SUFFIX = ".random_row_split"
@@ -86,20 +91,21 @@ def chain_of(row):
 
 
 # task -> (folder under data/, file prefix, (pdb_id, chain_id) of a row, the arguments the dataset passed
-#          to retrieve_labels, fold_valid_ratio, superfamily_split_ratio, superfamily_valid_ratio)
+#          to retrieve_labels, fold_split_ratio, fold_valid_ratio, superfamily_split_ratio,
+#          superfamily_valid_ratio), as in the dataset classes
 TASKS = {
-    "BindInt": ("functional/local/interpro", "processed_structured_binding_label", chain_of, interpro_query, .2, .2, .2),
-    "CatInt": ("functional/local/interpro", "processed_structured_activesite_label", chain_of, interpro_query, .2, .2, .2),
-    "Con": ("functional/local/interpro", "processed_structured_conservedsite_label", chain_of, interpro_query, .2, .2, .2),
-    "Rep": ("functional/local/interpro", "processed_structured_repeat_label", chain_of, interpro_query, .2, .2, .2),
+    "BindInt": ("functional/local/interpro", "processed_structured_binding_label", chain_of, interpro_query, .4, .2, .2, .2),
+    "CatInt": ("functional/local/interpro", "processed_structured_activesite_label", chain_of, interpro_query, .4, .2, .2, .2),
+    "Con": ("functional/local/interpro", "processed_structured_conservedsite_label", chain_of, interpro_query, .4, .2, .2, .2),
+    "Rep": ("functional/local/interpro", "processed_structured_repeat_label", chain_of, interpro_query, .4, .2, .2, .2),
     "BindBio": ("functional/local/biolip2", "processed_structured_binding_label",
-                lambda r: (r["pdb_id"], str(r["receptor_chain"])), biolip2_query, .2, .2, .2),
+                lambda r: (r["pdb_id"], str(r["receptor_chain"])), biolip2_query, .4, .2, .2, .2),
     "CatBio": ("functional/local/biolip2", "processed_structured_catalytic_label",
-               lambda r: (r["pdb_id"], str(r["receptor_chain"])), biolip2_query, .2, .2, .2),
+               lambda r: (r["pdb_id"], str(r["receptor_chain"])), biolip2_query, .4, .2, .2, .2),
     "Flex": ("physicochemical/atlas", "processed_structured",
-             lambda r: tuple(r["pdb_id_chain_id"].split("_")), atlas_query, .2, .2, .2),
+             lambda r: tuple(r["pdb_id_chain_id"].split("_")), atlas_query, .4, .2, .2, .2),
     "Ept": ("functional/local/proteinglue_epitoperegion", "processed_structured_epitope_region",
-            chain_of, epitope_query, .2, .4, .4),
+            chain_of, epitope_query, .5, .2, .4, .4),
 }
 
 
@@ -116,18 +122,29 @@ class FamilyLookup:
             self.domains[chain].append((fold, sf, family))
         self.counts = Counter()
 
+    @staticmethod
+    def matches(family, row):
+        """Does a family code fall under the row's fold and superfamily labels?
+
+        The released files hold CATH's per-level numbers (8, 10); files split with
+        full codes hold "1.10.8" and "1.10.8.10".
+        """
+        fold, sf, parts = row["fold_label"], row["superfamily_label"], family.split(".")
+        if isinstance(fold, str) and "." in fold:
+            return ".".join(parts[:3]) == fold and ".".join(parts[:4]) == sf
+        return (int(parts[2]), int(parts[3])) == (int(fold), int(sf))
+
     def __call__(self, row, chain_key, query):
         pdb_id, chain_id = chain_key(row)
-        labels = (row["fold_label"], row["superfamily_label"])
-        families = {family for fold, sf, family in self.domains.get(pdb_id + chain_id, [])
-                    if (fold, sf) == labels}
+        families = {family for _, _, family in self.domains.get(pdb_id + chain_id, [])
+                    if self.matches(family, row)}
         if len(families) == 1:
             self.counts["one domain"] += 1
             return families.pop()
         # several domains of the chain carry the row's labels (or the chain was not given):
         # ask retrieve_labels, which repeats the preprocessing's choice
         res = self.cath.retrieve_labels(*query(row), return_family=True)
-        if res is not None and (res[0], res[1]) == labels:
+        if res is not None and self.matches(res[3], row):
             self.counts["retrieve_labels"] += 1
             return res[3]
         self.counts["unresolved"] += 1
@@ -168,17 +185,50 @@ def resplit(rows, ratios):
     return new, len(dropped), protein_of
 
 
+def full_resplit(rows, ratios, lookup, chain_key, query):
+    """The whole split again, on full CATH codes: pool every row and run split_rows.
+
+    The rows' fold_label and superfamily_label become the full codes of their CATH
+    domain ("1.10.8", "1.10.8.10"), as a run from scratch now stores them.
+    """
+    everything = [r for split in SPLITS for r in rows[split]]
+    families = [lookup(r, chain_key, query) for r in everything]
+    missing = sum(f is None for f in families)
+    if missing:
+        raise SystemExit(f"{missing} rows have no CATH family; cannot split them by full codes")
+    for row, family in zip(everything, families):
+        parts = family.split(".")
+        row["fold_label"], row["superfamily_label"] = ".".join(parts[:3]), ".".join(parts[:4])
+    proteins = protein_groups([protein_keys(r) for r in everything])
+    train, valid, fold_test, sf_test, dropped = split_rows(
+        [r["fold_label"] for r in everything], [r["superfamily_label"] for r in everything], proteins,
+        *ratios, seed=SEED)
+    take = lambda idx: [everything[i] for i in idx.tolist()]  # noqa: E731
+    new = {"train": take(train), "validation": take(valid), "fold_test": take(fold_test),
+           "superfamily_test": take(sf_test)}
+    return new, len(dropped), {id(r): p for r, p in zip(everything, proteins)}
+
+
+def save(rows, path):
+    """Write through a temporary file, so a hard-linked copy of `path` is never overwritten."""
+    torch.save(rows, path + ".tmp")
+    os.replace(path + ".tmp", path)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--data_dir", required=True,
                         help="the release's data/ folder (holds CATH/, functional/, physicochemical/)")
     parser.add_argument("--tasks", nargs="+", default=list(TASKS), choices=list(TASKS))
     parser.add_argument("--dry_run", action="store_true", help="print the effect, write nothing")
+    parser.add_argument("--full_cath_codes", action="store_true",
+                        help="redo the whole split (fold level too) on full CATH codes; changes fold_test")
     args = parser.parse_args()
 
+    lookup = FamilyLookup(os.path.join(args.data_dir, "CATH")) if args.full_cath_codes else None
     table = []
     for task in args.tasks:
-        folder, prefix, _, _, *ratios = TASKS[task]
+        folder, prefix, chain_key, query, *ratios = TASKS[task]
         paths = {split: os.path.join(args.data_dir, folder, f"{prefix}_{split}") for split in SPLITS}
         rows = {}
         for split, path in paths.items():
@@ -186,7 +236,10 @@ def main():
             rows[split] = torch.load(source, weights_only=False)
             print(f"{task} {split}: {len(rows[split])} rows from {source}", flush=True)
 
-        new, dropped, protein_of = resplit(rows, ratios)
+        if args.full_cath_codes:
+            new, dropped, protein_of = full_resplit(rows, ratios, lookup, chain_key, query)
+        else:
+            new, dropped, protein_of = resplit(rows, ratios[1:])
         prots = {s: {protein_of[id(r)] for r in new[s]} for s in SPLITS}
         shared = max(len(prots[a] & prots[b]) for a, b in itertools.combinations(SPLITS, 2))
         seqs = {r["pdb_chain"].sequence for r in new["train"]}
@@ -200,7 +253,7 @@ def main():
             for split, path in paths.items():
                 if not os.path.exists(path + BACKUP_SUFFIX):
                     os.rename(path, path + BACKUP_SUFFIX)
-                torch.save(new[split], path)
+                save(new[split], path)
             caches = sorted(c for path in paths.values() for c in glob.glob(path + "_*tokenized*"))
             if caches:
                 print(f"{task}: delete these tokenized caches, they hold the old split:\n  " + "\n  ".join(caches))
