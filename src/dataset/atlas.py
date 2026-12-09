@@ -97,7 +97,7 @@ class AtlasDataset(BaseDataset):
             if res is None:
                 self.data[i] = None
             else:
-                self.data[i]["fold_label"], self.data[i]["superfamily_label"], _ = res
+                self.data[i]["fold_label"], self.data[i]["superfamily_label"], _, self.data[i]["family_label"] = res
 
         new_data = [x for x in self.data if x is not None]
         self.py_logger.info(f"After filtering, original {len(self.data)} "

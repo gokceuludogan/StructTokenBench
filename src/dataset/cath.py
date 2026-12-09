@@ -38,7 +38,7 @@ class CATHLabelMappingDataset():
 
         # load cath_domain and its annotations
         file = os.path.join(self.data_path, self.CATH_STRUCTURAL_CLASSIFICATION_FILE)
-        cath_annot = pd.read_csv(file, comment="#", header=None, delim_whitespace=True)
+        cath_annot = pd.read_csv(file, comment="#", header=None, sep=r"\s+")
         cath_annot.columns = self.CATH_STRUCTURAL_CLASSIFICATION_FIELDS
         cath_annot["pdb_id"] = cath_annot["cath_domain"].apply(lambda x: x[:4])
         cath_annot["pdb_id_chain_id"] = cath_annot["cath_domain"].apply(lambda x: x[:5])
@@ -68,9 +68,24 @@ class CATHLabelMappingDataset():
         # NOTE: the same pdb protein structure could have different domains 
         # corresponding to different fold and superfamily labels
 
+    @staticmethod
+    def family_code(entry):
+        """Full CATH code of a domain's S35 sequence family, e.g. "1.10.8.10.2"
+
+        CATH numbers each level within its parent, so the S35 number alone (or the fold
+        or superfamily number alone) is not unique; the full code is.
+        """
+        return ".".join(str(entry[x]) for x in [
+            "class_label", "architecture_label", "fold_label",
+            "superfamily_label", "S35_cluster_label"])
+
     def retrieve_labels(self, pdb_id, chain_id, ref_seq):
-        """Retrieve fold and superfamily labels for data splitting
+        """Retrieve fold, superfamily and family labels for data splitting
         `chain_id` could be "None"
+
+        Returns (fold_label, superfamily_label, chain_id, family_label), where
+        family_label is the full code of the matched domain's S35 family
+        (see family_code), or None if no CATH domain matches.
         """
 
         if chain_id == "None":
@@ -95,7 +110,7 @@ class CATHLabelMappingDataset():
                 if chain_id == "None":
                     chain_id = tmp["pdb_id_chain_id"][-1]
 
-                return tmp["fold_label"], tmp["superfamily_label"], chain_id
+                return tmp["fold_label"], tmp["superfamily_label"], chain_id, self.family_code(tmp)
             else:
 
                 return None
@@ -121,6 +136,6 @@ class CATHLabelMappingDataset():
         if chain_id == "None":
             chain_id = tmp["pdb_id_chain_id"][-1]
 
-        return tmp["fold_label"], tmp["superfamily_label"], chain_id
+        return tmp["fold_label"], tmp["superfamily_label"], chain_id, self.family_code(tmp)
     
         

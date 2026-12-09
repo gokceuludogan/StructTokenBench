@@ -89,7 +89,7 @@ class ProteinGLUEEpitopeRegionDataset(BaseDataset):
             if res is None:
                 self.data[i] = None
             else:
-                self.data[i]["fold_label"], self.data[i]["superfamily_label"], chain_id = res
+                self.data[i]["fold_label"], self.data[i]["superfamily_label"], chain_id, self.data[i]["family_label"] = res
                 # this dataset sometimes does not specify the chain ID
                 # but we can update it once we find the matched CATH label
                 if self.data[i]["chain_id"] is None:
